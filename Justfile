@@ -19,3 +19,7 @@ line-count:
         exit 1
     fi
     echo "All Rust source files are under 800 code lines."
+
+setup-hooks:
+    git config core.hooksPath .githooks
+

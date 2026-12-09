@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+remote="$1"
+zero_sha="0000000000000000000000000000000000000000"
+repo_root="$(git rev-parse --show-toplevel)"
+
+while read -r _local_ref local_sha remote_ref _remote_sha; do
+    if [ "$remote_ref" = "refs/heads/main" ] && [ "$local_sha" != "$zero_sha" ]; then
+        "${repo_root}/scripts/check-version.sh" --ref "$local_sha" --remote "$remote"
+    fi
+done
