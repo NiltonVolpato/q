@@ -9,29 +9,43 @@ mod search;
 mod status_bar;
 mod syntax;
 mod terminal;
+mod update;
 
 use std::io::Write as _;
 use std::process::ExitCode;
 
 use app::{App, EditorOutcome};
-use args::parse_args;
+use args::{ParsedCommand, parse_args};
 
 fn run() -> anyhow::Result<ExitCode> {
-    let Some(cli_args) = parse_args(std::env::args())? else {
-        return Ok(ExitCode::SUCCESS);
+    let cli_args = match parse_args(std::env::args())? {
+        ParsedCommand::Run(cli_args) => cli_args,
+        ParsedCommand::Version => {
+            update::print_version_and_check();
+            return Ok(ExitCode::SUCCESS);
+        }
+        ParsedCommand::Exit => return Ok(ExitCode::SUCCESS),
     };
 
-    match App::new(cli_args).run()? {
+    let update_handle = update::spawn_background_check();
+
+    let exit_code = match App::new(cli_args).run()? {
         EditorOutcome::AcceptStdout(buffer) => {
             let mut stdout = std::io::stdout().lock();
             for chunk in buffer.chunks() {
                 stdout.write_all(chunk.as_bytes())?;
             }
             stdout.flush()?;
-            Ok(ExitCode::SUCCESS)
+            ExitCode::SUCCESS
         }
-        EditorOutcome::Exit(code) => Ok(code),
+        EditorOutcome::Exit(code) => code,
+    };
+
+    if let Some(notice) = update_handle.and_then(|handle| handle.try_take_notice()) {
+        eprintln!("{notice}");
     }
+
+    Ok(exit_code)
 }
 
 fn main() -> ExitCode {
