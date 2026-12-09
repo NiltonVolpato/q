@@ -1,7 +1,18 @@
 [package]
-name = "q"
-version = "0.2.0"
+name = "kew"
+version = "0.3.0"
 edition = "2024"
+description = "Inline terminal editor, prompt input, syntax-highlighted pager, and interactive JSON/YAML/TOML/XML query tool"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/NiltonVolpato/q"
+readme = "README.md"
+keywords = ["editor", "tui", "terminal", "jq", "pager"]
+categories = ["command-line-utilities", "text-editors"]
+exclude = [".github/", ".githooks/", "scripts/", "Justfile"]
+
+[[bin]]
+name = "q"
+path = "src/main.rs"
 
 [features]
 default = [
@@ -110,27 +121,17 @@ jaq-fmts = "0.1"
 jaq-json = { version = "2.0", features = ["serde"] }
 jaq-std = "3.0"
 json-pretty-compact = "0.1"
-karet-core = "0.7.1"
-karet-editor = "0.7.1"
-karet-filetype = "0.7.1"
-karet-syntax = { version = "0.7.1" }
-karet-text = "0.7.1"
-karet-theme = "0.7.1"
-karet-treesitter = "0.7.1"
-karet-widgets = { git = "https://github.com/getkono/karet.git", rev = "d5dc704e9be3b7bc3a9792767746bb34bc5b49bb" }
+karet-core = "0.8.0"
+karet-editor = "0.8.0"
+karet-filetype = "0.8.0"
+karet-syntax = "0.8.0"
+karet-text = "0.8.0"
+karet-theme = "0.8.0"
+karet-treesitter = "0.8.0"
 ratatui = "0.30.2"
 serde = "1.0"
 serde_json = "1.0"
 update-informer = { version = "1.4", default-features = false, features = ["github", "ureq", "rustls"] }
-
-[patch.crates-io]
-karet-core = { git = "https://github.com/getkono/karet.git", rev = "d5dc704e9be3b7bc3a9792767746bb34bc5b49bb" }
-karet-editor = { git = "https://github.com/getkono/karet.git", rev = "d5dc704e9be3b7bc3a9792767746bb34bc5b49bb" }
-karet-filetype = { git = "https://github.com/getkono/karet.git", rev = "d5dc704e9be3b7bc3a9792767746bb34bc5b49bb" }
-karet-syntax = { git = "https://github.com/getkono/karet.git", rev = "d5dc704e9be3b7bc3a9792767746bb34bc5b49bb" }
-karet-text = { git = "https://github.com/getkono/karet.git", rev = "d5dc704e9be3b7bc3a9792767746bb34bc5b49bb" }
-karet-theme = { git = "https://github.com/getkono/karet.git", rev = "d5dc704e9be3b7bc3a9792767746bb34bc5b49bb" }
-karet-treesitter = { git = "https://github.com/getkono/karet.git", rev = "d5dc704e9be3b7bc3a9792767746bb34bc5b49bb" }
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }

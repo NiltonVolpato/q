@@ -7,6 +7,7 @@ mod query;
 mod query_ui;
 mod search;
 mod status_bar;
+mod symlinks;
 mod syntax;
 mod terminal;
 mod update;
@@ -22,6 +23,10 @@ fn run() -> anyhow::Result<ExitCode> {
         ParsedCommand::Run(cli_args) => cli_args,
         ParsedCommand::Version => {
             update::print_version_and_check();
+            return Ok(ExitCode::SUCCESS);
+        }
+        ParsedCommand::InstallSymlinks => {
+            symlinks::install_symlinks()?;
             return Ok(ExitCode::SUCCESS);
         }
         ParsedCommand::Exit => return Ok(ExitCode::SUCCESS),

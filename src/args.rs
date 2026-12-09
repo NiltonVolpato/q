@@ -25,6 +25,7 @@ pub struct CliArgs {
 pub enum ParsedCommand {
     Run(CliArgs),
     Version,
+    InstallSymlinks,
     Exit,
 }
 
@@ -36,8 +37,12 @@ pub enum ParsedCommand {
     arg_required_else_help = true
 )]
 struct Cli {
+    /// Create qe, qp, qv, and qq symlinks next to the q binary
+    #[arg(long)]
+    install_symlinks: bool,
+
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -170,11 +175,14 @@ impl QueryArgs {
 }
 
 fn parse_alias<P: CommandFactory + FromArgMatches>(
-    bin_name: &str,
+    bin_name: &'static str,
     rest: impl Iterator<Item = String>,
 ) -> Result<P, clap::Error> {
     let args = std::iter::once(bin_name.to_string()).chain(rest);
-    let matches = P::command().bin_name(bin_name).try_get_matches_from(args)?;
+    let matches = P::command()
+        .name(bin_name)
+        .bin_name(bin_name)
+        .try_get_matches_from(args)?;
     P::from_arg_matches(&matches)
 }
 
@@ -248,12 +256,23 @@ where
             let Some(cli) = handle_clap_result(Cli::try_parse_from(full_args))? else {
                 return Ok(ParsedCommand::Exit);
             };
+            if cli.install_symlinks {
+                if cli.command.is_some() {
+                    anyhow::bail!("--install-symlinks cannot be combined with a subcommand.");
+                }
+                return Ok(ParsedCommand::InstallSymlinks);
+            }
             match cli.command {
-                Command::Edit(edit_args) => Ok(ParsedCommand::Run(edit_args.into_cli_args()?)),
-                Command::Prompt(prompt_args) => Ok(ParsedCommand::Run(prompt_args.into_cli_args())),
-                Command::View(view_args) => Ok(ParsedCommand::Run(view_args.into_cli_args())),
-                Command::Query(query_args) => Ok(ParsedCommand::Run(query_args.into_cli_args())),
-                Command::Version => Ok(ParsedCommand::Version),
+                Some(Command::Edit(edit_args)) => Ok(ParsedCommand::Run(edit_args.into_cli_args()?)),
+                Some(Command::Prompt(prompt_args)) => {
+                    Ok(ParsedCommand::Run(prompt_args.into_cli_args()))
+                }
+                Some(Command::View(view_args)) => Ok(ParsedCommand::Run(view_args.into_cli_args())),
+                Some(Command::Query(query_args)) => {
+                    Ok(ParsedCommand::Run(query_args.into_cli_args()))
+                }
+                Some(Command::Version) => Ok(ParsedCommand::Version),
+                None => Ok(ParsedCommand::Exit),
             }
         }
     }
@@ -449,6 +468,16 @@ mod tests {
         );
 
         assert!(parse_args(["q", "version", "--unknown"]).is_err());
+    }
+
+    #[test]
+    fn test_install_symlinks_flag() {
+        assert_eq!(
+            parse_args(["q", "--install-symlinks"]).unwrap(),
+            ParsedCommand::InstallSymlinks
+        );
+        assert!(parse_args(["q", "--install-symlinks", "edit", "file.txt"]).is_err());
+        assert!(parse_args(["qe", "--install-symlinks"]).is_err());
     }
 
     #[test]

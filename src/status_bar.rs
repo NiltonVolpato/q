@@ -4,9 +4,10 @@ use karet_core::{LineCol, Range, ThemeRole};
 use karet_theme::Theme;
 use ratatui::{
     Frame,
-    layout::Rect,
+    layout::{Alignment, Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
+    widgets::Paragraph,
 };
 
 use crate::keymap::EditorMode;
@@ -149,12 +150,16 @@ impl<'a> StatusBar<'a> {
     }
 
     pub fn draw(self, frame: &mut Frame, area: Rect) {
-        karet_widgets::status::StatusBar {
-            bar: self.bar_style,
-            left: self.left,
-            right: self.right,
-        }
-        .draw(frame, area);
+        let right_width = u16::try_from(self.right.width()).unwrap_or(u16::MAX);
+        let [left_area, right_area] =
+            Layout::horizontal([Constraint::Min(0), Constraint::Length(right_width)]).areas(area);
+        frame.render_widget(Paragraph::new(self.left).style(self.bar_style), left_area);
+        frame.render_widget(
+            Paragraph::new(self.right)
+                .style(self.bar_style)
+                .alignment(Alignment::Right),
+            right_area,
+        );
     }
 }
 
