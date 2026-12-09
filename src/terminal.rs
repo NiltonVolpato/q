@@ -2,8 +2,8 @@ use std::fs::File;
 
 use crossterm::{
     event::{
-        DisableMouseCapture, EnableMouseCapture, KeyboardEnhancementFlags,
-        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode},
@@ -50,6 +50,7 @@ impl TerminalGuard {
         execute!(
             backend,
             EnableMouseCapture,
+            EnableBracketedPaste,
             PushKeyboardEnhancementFlags(
                 KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
                     | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
@@ -99,11 +100,17 @@ impl Drop for TerminalGuard {
                 let _ = execute!(
                     terminal.backend_mut(),
                     PopKeyboardEnhancementFlags,
+                    DisableBracketedPaste,
                     DisableMouseCapture
                 );
             } else if let Ok(tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
                 let mut backend = CrosstermBackend::new(tty);
-                let _ = execute!(backend, PopKeyboardEnhancementFlags, DisableMouseCapture);
+                let _ = execute!(
+                    backend,
+                    PopKeyboardEnhancementFlags,
+                    DisableBracketedPaste,
+                    DisableMouseCapture
+                );
             }
         }
         if self.stage != GuardStage::Restored {

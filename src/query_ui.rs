@@ -223,6 +223,100 @@ fn init_query_editor(initial_query: &str) -> anyhow::Result<(TextBuffer, EditorS
     Ok((buf, state))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueryControl {
+    Continue,
+    Accept,
+    Abort,
+}
+
+struct QuerySession {
+    query_buf: TextBuffer,
+    query_state: EditorState,
+    query_auto_closers: Vec<karet_core::LineCol>,
+    query_syntax: Option<SyntaxState>,
+    preview_buf: TextBuffer,
+    preview_state: EditorState,
+    preview_syntax: Option<SyntaxState>,
+    query_error: Option<String>,
+    null_suppressed: bool,
+    focus: QueryFocus,
+}
+
+impl QuerySession {
+    fn refresh_preview(&mut self, inputs: &[Val]) {
+        refresh_query_preview(
+            inputs,
+            &self.query_buf.text(),
+            &mut self.preview_buf,
+            &mut self.preview_state,
+            &mut self.preview_syntax,
+            &mut self.query_error,
+            &mut self.null_suppressed,
+        );
+    }
+
+    fn handle_event(&mut self, ev: Event, inputs: &[Val]) -> anyhow::Result<QueryControl> {
+        match ev {
+            Event::Key(key) if key.kind == crossterm::event::KeyEventKind::Press => {
+                if key.code == KeyCode::Tab && key.modifiers == KeyModifiers::NONE {
+                    self.focus = self.focus.toggle();
+                    return Ok(QueryControl::Continue);
+                }
+                if key.code == KeyCode::Esc
+                    || (key.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(key.code, KeyCode::Char('c' | 'q')))
+                {
+                    return Ok(QueryControl::Abort);
+                }
+                if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::NONE {
+                    return Ok(QueryControl::Accept);
+                }
+
+                match self.focus {
+                    QueryFocus::Query => {
+                        let action = map_key(key, EditorMode::Prompt);
+                        if editing::handle_action(
+                            action,
+                            &mut self.query_buf,
+                            &mut self.query_state,
+                            &OutputDestination::Stdout,
+                            &mut self.query_syntax,
+                            &mut self.query_auto_closers,
+                        )? {
+                            self.refresh_preview(inputs);
+                        }
+                    }
+                    QueryFocus::Output => {
+                        let action = map_key(key, EditorMode::View);
+                        let mut dummy_search = SearchState::default();
+                        handle_view_or_search_action(
+                            action,
+                            &self.preview_buf,
+                            &mut self.preview_state,
+                            &mut dummy_search,
+                        );
+                    }
+                }
+            }
+            Event::Paste(text)
+                if self.focus == QueryFocus::Query
+                    && editing::handle_paste(
+                        &mut self.query_buf,
+                        &mut self.query_state,
+                        &mut self.query_syntax,
+                        &mut self.query_auto_closers,
+                        &text,
+                    )? =>
+            {
+                self.refresh_preview(inputs);
+            }
+            _ => {}
+        }
+        Ok(QueryControl::Continue)
+    }
+}
+
 pub fn run_query_loop(
     guard: &mut TerminalGuard,
     cli_args: &CliArgs,
@@ -231,103 +325,120 @@ pub fn run_query_loop(
     file_name: &str,
 ) -> anyhow::Result<EditorOutcome> {
     let initial_query = cli_args.query.clone().unwrap_or_else(|| ".".to_owned());
-    let (mut query_buf, mut query_state) = init_query_editor(&initial_query)?;
-    let mut query_auto_closers = Vec::new();
-    let mut query_syntax: Option<SyntaxState> = None;
-
-    let (initial_out, mut query_error) = match evaluate_query(inputs, &initial_query) {
+    let (query_buf, query_state) = init_query_editor(&initial_query)?;
+    let (initial_out, query_error) = match evaluate_query(inputs, &initial_query) {
         Ok(out) => (out, None),
         Err(err) => (String::new(), Some(err)),
     };
-    let mut preview_buf = TextBuffer::from_text(&initial_out);
-    let mut preview_state = EditorState::new();
+    let preview_buf = TextBuffer::from_text(&initial_out);
     let json_lang = language_id_from_injection_name("json");
-    let mut preview_syntax = json_lang.map(|lang| SyntaxState::new(lang, &preview_buf.text()));
+    let preview_syntax = json_lang.map(|lang| SyntaxState::new(lang, &preview_buf.text()));
+    let mut session = QuerySession {
+        query_buf,
+        query_state,
+        query_auto_closers: Vec::new(),
+        query_syntax: None,
+        preview_buf,
+        preview_state: EditorState::new(),
+        preview_syntax,
+        query_error,
+        null_suppressed: false,
+        focus: QueryFocus::Query,
+    };
+
     let theme = Theme::dark();
-    let mut focus = QueryFocus::Query;
-    let mut null_suppressed = false;
     let lang_name = format_name(fmt);
     let mut viewport_area = Rect::default();
 
     loop {
-        let preview_folds = preview_syntax
+        let preview_folds = session
+            .preview_syntax
             .as_ref()
             .map_or(Vec::new(), |syn| resolve_folds(&syn.folds, &BTreeSet::new()));
 
         let render_ctx = QueryRenderContext {
-            preview_buf: &preview_buf,
-            preview_highlights: preview_syntax
+            preview_buf: &session.preview_buf,
+            preview_highlights: session
+                .preview_syntax
                 .as_ref()
                 .and_then(|syn| syn.rendered_highlights.as_ref()),
             preview_folds: &preview_folds,
-            query_buf: &query_buf,
-            focus,
-            query_error: query_error.as_deref(),
-            null_suppressed,
+            query_buf: &session.query_buf,
+            focus: session.focus,
+            query_error: session.query_error.as_deref(),
+            null_suppressed: session.null_suppressed,
             file_name,
             lang_name,
             theme: &theme,
         };
         guard.terminal_mut().draw(|frame| {
-            viewport_area = render_query(frame, &render_ctx, &mut preview_state, &mut query_state);
+            viewport_area = render_query(
+                frame,
+                &render_ctx,
+                &mut session.preview_state,
+                &mut session.query_state,
+            );
         })?;
         guard.set_viewport_area(viewport_area);
 
-        if event::poll(std::time::Duration::from_millis(50))?
-            && let Event::Key(key) = event::read()?
-            && key.kind == crossterm::event::KeyEventKind::Press
-        {
-            if key.code == KeyCode::Tab && key.modifiers == KeyModifiers::NONE {
-                focus = focus.toggle();
-                continue;
-            }
-            if key.code == KeyCode::Esc
-                || (key.modifiers.contains(KeyModifiers::CONTROL)
-                    && matches!(key.code, KeyCode::Char('c' | 'q')))
-            {
-                return Ok(EditorOutcome::Exit(std::process::ExitCode::from(1)));
-            }
-            if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::NONE {
-                let selected = match focus {
-                    QueryFocus::Query => query_buf,
-                    QueryFocus::Output => preview_buf,
-                };
-                return Ok(EditorOutcome::AcceptStdout(selected));
-            }
-
-            match focus {
-                QueryFocus::Query => {
-                    let action = map_key(key, EditorMode::Prompt);
-                    if editing::handle_action(
-                        action,
-                        &mut query_buf,
-                        &mut query_state,
-                        &OutputDestination::Stdout,
-                        &mut query_syntax,
-                        &mut query_auto_closers,
-                    )? {
-                        refresh_query_preview(
-                            inputs,
-                            &query_buf.text(),
-                            &mut preview_buf,
-                            &mut preview_state,
-                            &mut preview_syntax,
-                            &mut query_error,
-                            &mut null_suppressed,
-                        );
-                    }
+        if event::poll(std::time::Duration::from_millis(50))? {
+            match session.handle_event(event::read()?, inputs)? {
+                QueryControl::Continue => {}
+                QueryControl::Abort => {
+                    return Ok(EditorOutcome::Exit(std::process::ExitCode::from(1)));
                 }
-                QueryFocus::Output => {
-                    let action = map_key(key, EditorMode::View);
-                    let mut dummy_search = SearchState::default();
-                    handle_view_or_search_action(
-                        action,
-                        &preview_buf,
-                        &mut preview_state,
-                        &mut dummy_search,
-                    );
+                QueryControl::Accept => {
+                    let selected = match session.focus {
+                        QueryFocus::Query => session.query_buf,
+                        QueryFocus::Output => session.preview_buf,
+                    };
+                    return Ok(EditorOutcome::AcceptStdout(selected));
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::query::parse_inputs;
+
+    use super::*;
+
+    #[test]
+    fn test_query_paste_updates_filter_verbatim_and_refreshes_preview() {
+        let (inputs, _fmt) =
+            parse_inputs(br#"{"items":[{"name":"a"},{"name":"b"}]}"#, None, Some("json")).unwrap();
+        let (query_buf, query_state) = init_query_editor("").unwrap();
+        let mut session = QuerySession {
+            query_buf,
+            query_state,
+            query_auto_closers: Vec::new(),
+            query_syntax: None,
+            preview_buf: TextBuffer::from_text(""),
+            preview_state: EditorState::new(),
+            preview_syntax: None,
+            query_error: None,
+            null_suppressed: false,
+            focus: QueryFocus::Query,
+        };
+
+        let filter = r#".items[] | select(.name == "b") | .name"#;
+        let control = session
+            .handle_event(Event::Paste(filter.to_owned()), &inputs)
+            .unwrap();
+        assert_eq!(control, QueryControl::Continue);
+        assert_eq!(session.query_buf.text(), filter);
+        assert_eq!(session.query_error, None);
+        assert!(!session.null_suppressed);
+        assert_eq!(session.preview_buf.text().trim(), "\"b\"");
+
+        // Paste is ignored when Output pane has focus.
+        session.focus = QueryFocus::Output;
+        let control = session
+            .handle_event(Event::Paste("ignored".to_owned()), &inputs)
+            .unwrap();
+        assert_eq!(control, QueryControl::Continue);
+        assert_eq!(session.query_buf.text(), filter);
     }
 }

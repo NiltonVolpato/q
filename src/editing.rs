@@ -205,6 +205,32 @@ fn remap_auto_closers(auto_closers: &mut Vec<LineCol>, edits: &[TextEdit]) {
     auto_closers.dedup();
 }
 
+/// Insert pasted text verbatim in a single atomic edit, normalizing line
+/// endings (`\r\n` and `\r` to `\n`), bypassing auto-pairing, and remapping
+/// any tracked auto-closers across the edit.
+///
+/// # Errors
+/// Returns an error if applying the edit to `buffer` fails.
+pub fn handle_paste(
+    buffer: &mut TextBuffer,
+    state: &mut EditorState,
+    syntax_state: &mut Option<SyntaxState>,
+    auto_closers: &mut Vec<LineCol>,
+    text: &str,
+) -> anyhow::Result<bool> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized.is_empty() {
+        return Ok(false);
+    }
+    let edit = editing::insert(
+        state.cursor(),
+        state.selection_range(),
+        buffer.version(),
+        &normalized,
+    );
+    apply_single_edit(buffer, state, syntax_state, &edit, Some(auto_closers))
+}
+
 pub fn handle_insert_char(
     buffer: &mut TextBuffer,
     state: &mut EditorState,
@@ -368,51 +394,42 @@ pub fn handle_edit_action(
         Action::DeleteBackward => {
             handle_backspace(buffer, state, destination, syntax_state, auto_closers)
         }
-        Action::DeleteForward => {
-            auto_closers.clear();
-            apply_opt_single_edit(
+        Action::DeleteForward => apply_opt_single_edit(
+            buffer,
+            state,
+            syntax_state,
+            editing::delete_forward(
+                state.cursor(),
+                state.selection_range(),
                 buffer,
-                state,
-                syntax_state,
-                editing::delete_forward(
-                    state.cursor(),
-                    state.selection_range(),
-                    buffer,
-                    buffer.version(),
-                ),
-                None,
-            )
-        }
-        Action::DeleteWordBackward => {
-            auto_closers.clear();
-            apply_opt_single_edit(
+                buffer.version(),
+            ),
+            Some(auto_closers),
+        ),
+        Action::DeleteWordBackward => apply_opt_single_edit(
+            buffer,
+            state,
+            syntax_state,
+            editing::delete_word_backward(
+                state.cursor(),
+                state.selection_range(),
                 buffer,
-                state,
-                syntax_state,
-                editing::delete_word_backward(
-                    state.cursor(),
-                    state.selection_range(),
-                    buffer,
-                    buffer.version(),
-                ),
-                None,
-            )
-        }
-        Action::DeleteWordForward => {
-            auto_closers.clear();
-            apply_opt_single_edit(
+                buffer.version(),
+            ),
+            Some(auto_closers),
+        ),
+        Action::DeleteWordForward => apply_opt_single_edit(
+            buffer,
+            state,
+            syntax_state,
+            editing::delete_word_forward(
+                state.cursor(),
+                state.selection_range(),
                 buffer,
-                state,
-                syntax_state,
-                editing::delete_word_forward(
-                    state.cursor(),
-                    state.selection_range(),
-                    buffer,
-                    buffer.version(),
-                ),
-                None,
-            )
-        }
+                buffer.version(),
+            ),
+            Some(auto_closers),
+        ),
         _ => Ok(false),
     }
 }
@@ -477,309 +494,5 @@ pub fn handle_action(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use karet_core::LineCol;
-    use karet_treesitter::languages;
-
-    use super::*;
-
-    #[test]
-    fn test_cursor_move_with_extend_creates_selection() {
-        let mut buffer = TextBuffer::from_text("line 1\nline 2");
-        let mut state = EditorState::new();
-
-        let changed = handle_action(
-            Action::MoveRight { extend: true },
-            &mut buffer,
-            &mut state,
-            &OutputDestination::Stdout,
-            &mut None,
-            &mut Vec::new(),
-        )
-        .unwrap();
-
-        assert!(!changed);
-        assert_eq!(state.cursor(), LineCol::new(0, 1));
-        let sel = state.selection_range().unwrap();
-        assert_eq!(sel.start, LineCol::new(0, 0));
-        assert_eq!(sel.end, LineCol::new(0, 1));
-    }
-
-    #[test]
-    fn test_cursor_move_without_extend_clears_selection() {
-        let mut buffer = TextBuffer::from_text("line 1\nline 2");
-        let mut state = EditorState::new();
-
-        let changed = handle_action(
-            Action::MoveRight { extend: false },
-            &mut buffer,
-            &mut state,
-            &OutputDestination::Stdout,
-            &mut None,
-            &mut Vec::new(),
-        )
-        .unwrap();
-
-        assert!(!changed);
-        assert_eq!(state.cursor(), LineCol::new(0, 1));
-        let sel = state.selection_range();
-        assert!(sel.is_none() || sel.unwrap().start == sel.unwrap().end);
-    }
-
-    #[test]
-    fn test_indent_and_dedent() {
-        let mut buffer = TextBuffer::from_text("hello\nworld");
-        let mut state = EditorState::new();
-        let dest = OutputDestination::Stdout;
-
-        handle_action(
-            Action::Indent,
-            &mut buffer,
-            &mut state,
-            &dest,
-            &mut None,
-            &mut Vec::new(),
-        )
-        .unwrap();
-        assert_eq!(buffer.text(), "    hello\nworld");
-
-        handle_action(
-            Action::Dedent,
-            &mut buffer,
-            &mut state,
-            &dest,
-            &mut None,
-            &mut Vec::new(),
-        )
-        .unwrap();
-        assert_eq!(buffer.text(), "hello\nworld");
-    }
-
-    #[test]
-    fn test_toggle_comment() {
-        let mut buffer = TextBuffer::from_text("fn main() {\n    let x = 1;\n}\n");
-        let mut state = EditorState::new();
-        let dest = OutputDestination::File(PathBuf::from("test.rs"));
-        let mut syntax = Some(SyntaxState::new(languages::RUST.unwrap(), &buffer.text()));
-
-        handle_action(
-            Action::ToggleComment,
-            &mut buffer,
-            &mut state,
-            &dest,
-            &mut syntax,
-            &mut Vec::new(),
-        )
-        .unwrap();
-        assert_eq!(buffer.text(), "// fn main() {\n    let x = 1;\n}\n");
-
-        handle_action(
-            Action::ToggleComment,
-            &mut buffer,
-            &mut state,
-            &dest,
-            &mut syntax,
-            &mut Vec::new(),
-        )
-        .unwrap();
-        assert_eq!(buffer.text(), "fn main() {\n    let x = 1;\n}\n");
-    }
-
-    #[test]
-    fn test_multi_language_comment_toggling() {
-        let mut py_buffer = TextBuffer::from_text("def hello(): pass");
-        let mut py_state = EditorState::new();
-        let py_dest = OutputDestination::File(PathBuf::from("test.py"));
-        let mut py_syntax = Some(SyntaxState::new(
-            languages::PYTHON.unwrap(),
-            &py_buffer.text(),
-        ));
-
-        handle_action(
-            Action::ToggleComment,
-            &mut py_buffer,
-            &mut py_state,
-            &py_dest,
-            &mut py_syntax,
-            &mut Vec::new(),
-        )
-        .unwrap();
-        assert_eq!(py_buffer.text(), "# def hello(): pass");
-
-        handle_action(
-            Action::ToggleComment,
-            &mut py_buffer,
-            &mut py_state,
-            &py_dest,
-            &mut py_syntax,
-            &mut Vec::new(),
-        )
-        .unwrap();
-        assert_eq!(py_buffer.text(), "def hello(): pass");
-
-        let mut html_buffer = TextBuffer::from_text("<div>hello</div>");
-        let mut html_state = EditorState::new();
-        let html_dest = OutputDestination::File(PathBuf::from("index.html"));
-        let mut html_syntax = Some(SyntaxState::new(
-            languages::HTML.unwrap(),
-            &html_buffer.text(),
-        ));
-
-        handle_action(
-            Action::ToggleComment,
-            &mut html_buffer,
-            &mut html_state,
-            &html_dest,
-            &mut html_syntax,
-            &mut Vec::new(),
-        )
-        .unwrap();
-        assert_eq!(html_buffer.text(), "<!-- <div>hello</div> -->");
-    }
-
-    #[test]
-    fn test_closing_bracket_auto_dedent() {
-        let text = "fn test() {\n        \n";
-        let mut buffer = TextBuffer::from_text(text);
-        let mut state = EditorState::new();
-        state.set_caret(&buffer, LineCol::new(1, 8));
-        let dest = OutputDestination::File(PathBuf::from("test.rs"));
-        let mut syntax = Some(SyntaxState::new(languages::RUST.unwrap(), text));
-        let mut closers = Vec::new();
-
-        handle_action(
-            Action::InsertChar('}'),
-            &mut buffer,
-            &mut state,
-            &dest,
-            &mut syntax,
-            &mut closers,
-        )
-        .unwrap();
-
-        assert_eq!(buffer.text(), "fn test() {\n}\n");
-        assert_eq!(state.cursor(), LineCol::new(1, 1));
-    }
-
-    #[test]
-    fn test_closing_bracket_dedent_without_preexisting_pair() {
-        let text = "impl Foo {\n    bar()\n        ";
-        let mut buffer = TextBuffer::from_text(text);
-        let mut state = EditorState::new();
-        state.set_caret(&buffer, LineCol::new(2, 8));
-        let dest = OutputDestination::File(PathBuf::from("test.rs"));
-        let mut syntax = Some(SyntaxState::new(languages::RUST.unwrap(), text));
-        let mut closers = Vec::new();
-
-        handle_action(
-            Action::InsertChar('}'),
-            &mut buffer,
-            &mut state,
-            &dest,
-            &mut syntax,
-            &mut closers,
-        )
-        .unwrap();
-
-        assert_eq!(buffer.text(), "impl Foo {\n    bar()\n}");
-        assert_eq!(state.cursor(), LineCol::new(2, 1));
-    }
-
-    fn run_actions(
-        actions: &[Action],
-        dest: &OutputDestination,
-        syntax: &mut Option<SyntaxState>,
-    ) -> (TextBuffer, EditorState, Vec<LineCol>) {
-        let mut buffer = TextBuffer::from_text("");
-        let mut state = EditorState::new();
-        let mut closers = Vec::new();
-        for &action in actions {
-            handle_action(action, &mut buffer, &mut state, dest, syntax, &mut closers).unwrap();
-        }
-        (buffer, state, closers)
-    }
-
-    #[test]
-    fn test_autopair_insert_and_step_over() {
-        let dest = OutputDestination::File(PathBuf::from("test.rs"));
-        let mut syntax = Some(SyntaxState::new(languages::RUST.unwrap(), ""));
-
-        let (buffer, state, closers) =
-            run_actions(&[Action::InsertChar('{')], &dest, &mut syntax);
-        assert_eq!(buffer.text(), "{}");
-        assert_eq!(state.cursor(), LineCol::new(0, 1));
-        assert_eq!(closers, vec![LineCol::new(0, 1)]);
-
-        let (buffer, state, closers) = run_actions(
-            &[Action::InsertChar('{'), Action::InsertChar('}')],
-            &dest,
-            &mut syntax,
-        );
-        assert_eq!(buffer.text(), "{}");
-        assert_eq!(state.cursor(), LineCol::new(0, 2));
-        assert_eq!(closers, []);
-    }
-
-    #[test]
-    fn test_autopair_empty_backspace() {
-        let dest = OutputDestination::File(PathBuf::from("test.rs"));
-        let mut syntax = Some(SyntaxState::new(languages::RUST.unwrap(), ""));
-        let (buffer, state, _) = run_actions(
-            &[Action::InsertChar('{'), Action::DeleteBackward],
-            &dest,
-            &mut syntax,
-        );
-        assert_eq!(buffer.text(), "");
-        assert_eq!(state.cursor(), LineCol::new(0, 0));
-    }
-
-    #[test]
-    fn test_autopair_newline_bracket_expansion() {
-        let dest = OutputDestination::File(PathBuf::from("test.rs"));
-        let mut syntax = Some(SyntaxState::new(languages::RUST.unwrap(), ""));
-        let (buffer, state, _) = run_actions(
-            &[Action::InsertChar('{'), Action::InsertNewline],
-            &dest,
-            &mut syntax,
-        );
-        assert_eq!(buffer.text(), "{\n    \n}");
-        assert_eq!(state.cursor(), LineCol::new(1, 4));
-    }
-
-    #[test]
-    fn test_autopair_step_over_after_typing_inside() {
-        let mut syntax = None;
-        let (buffer, state, closers) = run_actions(
-            &[
-                Action::InsertChar('['),
-                Action::InsertChar('0'),
-                Action::InsertChar(']'),
-            ],
-            &OutputDestination::Stdout,
-            &mut syntax,
-        );
-        assert_eq!(buffer.text(), "[0]");
-        assert_eq!(state.cursor(), LineCol::new(0, 3));
-        assert_eq!(closers, []);
-    }
-
-    #[test]
-    fn test_autopair_step_over_after_backspace_inside() {
-        let mut syntax = None;
-        let (buffer, state, closers) = run_actions(
-            &[
-                Action::InsertChar('['),
-                Action::InsertChar('a'),
-                Action::DeleteBackward,
-                Action::InsertChar(']'),
-            ],
-            &OutputDestination::Stdout,
-            &mut syntax,
-        );
-        assert_eq!(buffer.text(), "[]");
-        assert_eq!(state.cursor(), LineCol::new(0, 2));
-        assert_eq!(closers, []);
-    }
-}
+#[path = "editing_tests.rs"]
+mod tests;

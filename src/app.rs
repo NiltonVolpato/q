@@ -13,7 +13,7 @@ use karet_treesitter::{LanguageId, language_id_from_injection_name, language_id_
 use ratatui::layout::{Position, Rect};
 
 use crate::args::{CliArgs, OutputDestination};
-use crate::editing::handle_action;
+use crate::editing::{handle_action, handle_paste};
 use crate::keymap::{Action, EditorMode, map_key};
 use crate::mouse::{
     ClickTracker, EditorDrag, MouseContext, handle_drag_autoscroll, handle_mouse_event,
@@ -250,6 +250,38 @@ fn handle_key_press(key: KeyEvent, ctx: &mut KeyContext<'_>) -> anyhow::Result<L
     }
 }
 
+fn handle_paste_event(text: &str, ctx: &mut KeyContext<'_>) -> anyhow::Result<bool> {
+    if *ctx.in_confirm_discard {
+        return Ok(false);
+    }
+
+    if ctx.search.active {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let first_line = normalized.split('\n').next().unwrap_or("");
+        if !first_line.is_empty() {
+            ctx.search.query.push_str(first_line);
+            ctx.search
+                .update_matches(ctx.buffer, ctx.state.scroll_line());
+            if let Some(range) = ctx.search.current_range() {
+                ctx.state.center_on(range.start.line);
+            }
+        }
+        return Ok(false);
+    }
+
+    if ctx.cli_args.mode == EditorMode::View {
+        return Ok(false);
+    }
+
+    handle_paste(
+        ctx.buffer,
+        ctx.state,
+        ctx.syntax_state,
+        ctx.auto_closers,
+        text,
+    )
+}
+
 pub fn handle_view_or_search_action(
     action: Action,
     buffer: &TextBuffer,
@@ -440,6 +472,20 @@ fn resolve_language(cli_args: &CliArgs) -> (Option<LanguageId>, &'static str) {
     }
 }
 
+fn handle_input_event(ev: Event, ctx: &mut KeyContext<'_>) -> anyhow::Result<LoopControl> {
+    match ev {
+        Event::Key(key) if key.kind == crossterm::event::KeyEventKind::Press => {
+            handle_key_press(key, ctx)
+        }
+        Event::Paste(text) => Ok(LoopControl::Continue {
+            text_changed: handle_paste_event(&text, ctx)?,
+        }),
+        _ => Ok(LoopControl::Continue {
+            text_changed: false,
+        }),
+    }
+}
+
 fn run_editor_loop(
     guard: &mut TerminalGuard,
     cli_args: &CliArgs,
@@ -497,7 +543,7 @@ fn run_editor_loop(
             let mut text_changed = false;
 
             match event::read()? {
-                Event::Key(key) if key.kind == crossterm::event::KeyEventKind::Press => {
+                ev @ (Event::Key(_) | Event::Paste(_)) => {
                     click_tracker.reset();
                     editor_drag = None;
                     let mut key_ctx = KeyContext {
@@ -509,12 +555,10 @@ fn run_editor_loop(
                         auto_closers: &mut auto_closers,
                         search: &mut search,
                     };
-                    match handle_key_press(key, &mut key_ctx)? {
+                    match handle_input_event(ev, &mut key_ctx)? {
                         LoopControl::Continue {
                             text_changed: changed,
-                        } => {
-                            text_changed = changed;
-                        }
+                        } => text_changed = changed,
                         LoopControl::Exit(code) => return Ok(EditorOutcome::Exit(code)),
                         LoopControl::AcceptStdout => {
                             return Ok(EditorOutcome::AcceptStdout(buffer));
@@ -550,270 +594,5 @@ fn run_editor_loop(
 }
 
 #[cfg(test)]
-mod tests {
-    use karet_core::LineCol;
-    use karet_editor::editing;
-
-    use super::*;
-
-    #[test]
-    fn test_new_file_save_and_dirty_lifecycle() {
-        let temp_dir = std::env::temp_dir();
-        let temp_file = temp_dir.join(format!(
-            "qe_test_{}.txt",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-
-        let mut buffer = TextBuffer::from_text("");
-        assert!(!buffer.is_dirty());
-
-        let edit = editing::insert(LineCol::new(0, 0), None, buffer.version(), "hello world");
-        buffer.apply_simple(&edit.change).unwrap();
-        assert!(buffer.is_dirty());
-
-        buffer.save(&temp_file).unwrap();
-        assert!(!buffer.is_dirty());
-
-        let content = std::fs::read_to_string(&temp_file).unwrap();
-        assert_eq!(content.trim(), "hello world");
-
-        let _ = std::fs::remove_file(temp_file);
-    }
-
-    #[test]
-    fn test_handle_key_press_abort_and_confirm_discard_flow() {
-        let cli_args = CliArgs {
-            mode: EditorMode::Normal,
-            destination: OutputDestination::File(PathBuf::from("test.txt")),
-            language: None,
-            query: None,
-            format: None,
-        };
-        let mut buffer = TextBuffer::from_text("clean text");
-        let mut state = EditorState::new();
-        let mut in_confirm_discard = false;
-        let mut search = SearchState::default();
-
-        let mut key_ctx = KeyContext {
-            in_confirm_discard: &mut in_confirm_discard,
-            cli_args: &cli_args,
-            buffer: &mut buffer,
-            state: &mut state,
-            syntax_state: &mut None,
-            auto_closers: &mut Vec::new(),
-            search: &mut search,
-        };
-
-        let res = handle_key_press(
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-            &mut key_ctx,
-        )
-        .unwrap();
-        assert!(matches!(res, LoopControl::Exit(code) if code == ExitCode::from(1)));
-        assert!(!*key_ctx.in_confirm_discard);
-
-        let edit = editing::insert(LineCol::new(0, 0), None, key_ctx.buffer.version(), "dirty ");
-        key_ctx.buffer.apply_simple(&edit.change).unwrap();
-        assert!(key_ctx.buffer.is_dirty());
-
-        let res = handle_key_press(
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-            &mut key_ctx,
-        )
-        .unwrap();
-        assert!(matches!(
-            res,
-            LoopControl::Continue {
-                text_changed: false
-            }
-        ));
-        assert!(*key_ctx.in_confirm_discard);
-
-        let res = handle_key_press(
-            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
-            &mut key_ctx,
-        )
-        .unwrap();
-        assert!(matches!(
-            res,
-            LoopControl::Continue {
-                text_changed: false
-            }
-        ));
-        assert!(!*key_ctx.in_confirm_discard);
-
-        handle_key_press(
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-            &mut key_ctx,
-        )
-        .unwrap();
-        assert!(*key_ctx.in_confirm_discard);
-
-        let res = handle_key_press(
-            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
-            &mut key_ctx,
-        )
-        .unwrap();
-        assert!(matches!(res, LoopControl::Exit(code) if code == ExitCode::from(1)));
-    }
-
-    #[test]
-    fn test_handle_key_press_prompt_mode_accept_file() {
-        let temp_dir = std::env::temp_dir();
-        let temp_file = temp_dir.join(format!(
-            "qe_prompt_test_{}.txt",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let cli_args = CliArgs {
-            mode: EditorMode::Prompt,
-            destination: OutputDestination::File(temp_file.clone()),
-            language: None,
-            query: None,
-            format: None,
-        };
-        let mut buffer = TextBuffer::from_text("commit message");
-        let mut state = EditorState::new();
-        let mut in_confirm_discard = false;
-        let mut search = SearchState::default();
-
-        let mut key_ctx = KeyContext {
-            in_confirm_discard: &mut in_confirm_discard,
-            cli_args: &cli_args,
-            buffer: &mut buffer,
-            state: &mut state,
-            syntax_state: &mut None,
-            auto_closers: &mut Vec::new(),
-            search: &mut search,
-        };
-
-        let res = handle_key_press(
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            &mut key_ctx,
-        )
-        .unwrap();
-        assert!(matches!(res, LoopControl::Exit(code) if code == ExitCode::SUCCESS));
-        assert!(temp_file.exists());
-        let _ = std::fs::remove_file(temp_file);
-    }
-
-    #[test]
-    fn test_handle_key_press_prompt_mode_accept_stdout() {
-        let cli_args = CliArgs {
-            mode: EditorMode::Prompt,
-            destination: OutputDestination::Stdout,
-            language: None,
-            query: None,
-            format: None,
-        };
-        let mut buffer = TextBuffer::from_text("piped commit message");
-        let mut state = EditorState::new();
-        let mut in_confirm_discard = false;
-        let mut search = SearchState::default();
-
-        let mut key_ctx = KeyContext {
-            in_confirm_discard: &mut in_confirm_discard,
-            cli_args: &cli_args,
-            buffer: &mut buffer,
-            state: &mut state,
-            syntax_state: &mut None,
-            auto_closers: &mut Vec::new(),
-            search: &mut search,
-        };
-
-        let res = handle_key_press(
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            &mut key_ctx,
-        )
-        .unwrap();
-        assert_eq!(res, LoopControl::AcceptStdout);
-    }
-
-    #[test]
-    fn test_handle_key_press_view_mode_quit_and_search() {
-        let cli_args = CliArgs {
-            mode: EditorMode::View,
-            destination: OutputDestination::Stdout,
-            language: Some("rust".to_owned()),
-            query: None,
-            format: None,
-        };
-        let mut buffer = TextBuffer::from_text("fn main() {\n    println!(\"hi\");\n}\n");
-        let mut state = EditorState::new();
-        let mut in_confirm_discard = false;
-        let mut search = SearchState::default();
-        let mut syntax_state = None;
-        let mut auto_closers = Vec::new();
-        let mut key_ctx = KeyContext {
-            in_confirm_discard: &mut in_confirm_discard,
-            cli_args: &cli_args,
-            buffer: &mut buffer,
-            state: &mut state,
-            syntax_state: &mut syntax_state,
-            auto_closers: &mut auto_closers,
-            search: &mut search,
-        };
-
-        handle_key_press(
-            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
-            &mut key_ctx,
-        )
-        .unwrap();
-        assert!(key_ctx.search.active);
-
-        for ch in "main".chars() {
-            handle_key_press(
-                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
-                &mut key_ctx,
-            )
-            .unwrap();
-        }
-        assert_eq!(key_ctx.search.matches.len(), 1);
-
-        handle_key_press(
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            &mut key_ctx,
-        )
-        .unwrap();
-        assert!(!key_ctx.search.active);
-        assert_eq!(key_ctx.search.matches.len(), 1);
-
-        let res = handle_key_press(
-            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
-            &mut key_ctx,
-        )
-        .unwrap();
-        assert_eq!(res, LoopControl::Exit(ExitCode::SUCCESS));
-    }
-
-    #[test]
-    fn test_stdout_chunk_streaming_parity() {
-        let content = "line 1\nline 2 with some words\nline 3\n";
-        let buffer = TextBuffer::from_text(content);
-        let mut out = Vec::new();
-        for chunk in buffer.chunks() {
-            out.extend_from_slice(chunk.as_bytes());
-        }
-        assert_eq!(String::from_utf8(out).unwrap(), content);
-    }
-
-    #[test]
-    fn test_from_bytes_bom_and_crlf_detection() {
-        let mut raw = vec![0xEF, 0xBB, 0xBF];
-        raw.extend_from_slice(b"first line\r\nsecond line\r\n");
-        let buffer = TextBuffer::from_bytes(&raw).unwrap();
-        assert_eq!(buffer.encoding(), karet_text::Encoding::Utf8Bom);
-        assert_eq!(buffer.eol(), karet_text::Eol::Crlf);
-        assert_eq!(buffer.line_count(), 3);
-        assert_eq!(buffer.line(0).unwrap(), "first line");
-        assert_eq!(buffer.line(1).unwrap(), "second line");
-
-        let invalid = [0xFF, 0xFE, 0xFD];
-        assert!(TextBuffer::from_bytes(&invalid).is_err());
-    }
-}
+#[path = "app_tests.rs"]
+mod tests;
