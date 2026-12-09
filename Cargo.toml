@@ -8,7 +8,7 @@ repository = "https://github.com/NiltonVolpato/q"
 readme = "README.md"
 keywords = ["editor", "tui", "terminal", "jq", "pager"]
 categories = ["command-line-utilities", "text-editors"]
-exclude = [".github/", ".githooks/", "assets/", "scripts/", "Justfile"]
+exclude = [".github/", ".githooks/", "scripts/", "Justfile"]
 
 [[bin]]
 name = "q"

@@ -4,7 +4,7 @@ An inline terminal editor, prompt input, syntax-highlighted pager, and interacti
 
 `q` renders in an **inline viewport** directly in your terminal rather than taking over the full screen, making it quick to compose multi-line prompts, make fast edits, inspect piped output, or explore JSON/YAML/TOML/XML streams.
 
-![Editing README.md inline with qe](https://raw.githubusercontent.com/NiltonVolpato/q/main/assets/screenshot.png)
+![Editing README.md inline with qe](https://raw.githubusercontent.com/NiltonVolpato/q/assets/screenshot.png)
 
 ## Installation
 
